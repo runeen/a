@@ -23,29 +23,40 @@ type Message struct {
 	message		[]byte	
 }
 
-func removeUserFromSlice(users []User, toRemove string) error {
+func removeUserFromSlice(users []User, toRemove string) ([]User, error) {
 	indexToRemove := 0
 
 	for toRemove != users[indexToRemove].username {
 		indexToRemove++
 		if indexToRemove == len(users) {
-			return errors.New("Could not find connection to remove")
+			return nil, errors.New("Could not find connection to remove")
 		}
 	}
 
 	users = append(users[:indexToRemove], users[indexToRemove+1:]...)
-	return nil
+	return users, nil
+
 }
 
 func handleActiveUsers(userToAdd chan User, userToRemove chan User, users chan []User) {
 	activeUsers := []User{}
-
+	var err error
 	for {
+		log.Println(activeUsers)
 		select {
 		case toAdd := <-userToAdd:
-			activeUsers = append(activeUsers, toAdd)
+			ok := true
+			for _, existingUser := range(activeUsers) {
+				if toAdd.username == existingUser.username {
+					toAdd.connection.Close()
+					ok = false
+					break
+				}
+			}
+			if ok { activeUsers = append(activeUsers, toAdd) }
+
 		case toRemove := <-userToRemove:
-			err := removeUserFromSlice(activeUsers, toRemove.username)
+			activeUsers, err = removeUserFromSlice(activeUsers, toRemove.username)
 			if err != nil {
 				log.Printf("%v", err)
 			}
@@ -84,14 +95,16 @@ func respondToUsers(newMessage chan Message, users chan []User) error {
 	for {
 		select {
 		case messageToSend := <-newMessage:
+			log.Println(messageToSend.message)
 			activeUsers := <-users
-			bytesToSend := messageByteArr(messageToSend)
 			for _, user := range activeUsers{
-				if user.username != messageToSend.username {	
-					err := user.connection.WriteMessage(1, bytesToSend) 
-					if err != nil {
-						log.Println("sendingToAllUsers: %v", err)
-					}
+				err := user.connection.WriteMessage(1, []byte(messageToSend.username)) 
+				if err != nil {
+					log.Println("sendingToAllUsers: ", err)
+				}
+				err = user.connection.WriteMessage(1, messageToSend.message)
+				if err != nil {
+					log.Println("sendingToAllUsers: ", err)
 				}
 			}
 		}
