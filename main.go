@@ -1,105 +1,99 @@
 package main
 
-
 import (
+	//"bytes"
+	"errors"
 	"flag"
 	"log"
+	"fmt"
 	"net/http"
-	"errors"
-	"bytes"
-	
+
 	"github.com/gorilla/websocket"
 )
 
 var addr = flag.String("addr", "localhost:6428", "http service address")
 
-func addClients(connectionToAdd chan *websocket.Conn, connections chan connectionArrayValue) {
-	connectedUsers := []*websocket.Conn{}
-
-	for {
-		select {
-		case newConnection := <-connectionToAdd:
-			connectedUsers = append(connectedUsers, newConnection)
-			connections <- connectionArrayValue{connections: connectedUsers, sender: "addClients"}
-		case newArrayValue := <-connections:
-			if newArrayValue.sender != "addClients" {
-				connectedUsers = newArrayValue.connections
-			}
-		}
-	}
-
+type User struct {
+	username	string
+	connection  *websocket.Conn
 }
 
+type Message struct {
+	username	string
+	message		[]byte	
+}
 
-func removeConnectionFromArray(connections []*websocket.Conn, toRemove *websocket.Conn) error {
+func removeUserFromSlice(users []User, toRemove string) error {
 	indexToRemove := 0
 
-	for connections[indexToRemove] != connections[indexToRemove] {
+	for toRemove != users[indexToRemove].username {
 		indexToRemove++
-		if indexToRemove == len(connections) {
+		if indexToRemove == len(users) {
 			return errors.New("Could not find connection to remove")
 		}
 	}
-	
-	connections = append(connections[: indexToRemove], connections[indexToRemove + 1:]...)
+
+	users = append(users[:indexToRemove], users[indexToRemove+1:]...)
 	return nil
 }
 
-
-func removeClients(connectionToRemove chan *websocket.Conn, connections chan connectionArrayValue) {
-	connectedUsers := []*websocket.Conn{}
+func handleActiveUsers(userToAdd chan User, userToRemove chan User, users chan []User) {
+	activeUsers := []User{}
 
 	for {
 		select {
-		case toRemove := <-connectionToRemove:
-			err := removeConnectionFromArray(connectedUsers, toRemove)
+		case toAdd := <-userToAdd:
+			activeUsers = append(activeUsers, toAdd)
+		case toRemove := <-userToRemove:
+			err := removeUserFromSlice(activeUsers, toRemove.username)
 			if err != nil {
-				log.Println("removeClients: %v", err)
-				panic(err)
+				log.Printf("%v", err)
 			}
-			connections <-connectionArrayValue{connections: connectedUsers, sender: "removeClients"}
-		case newArrayValue := <-connections:
-			if newArrayValue.sender != "removeClients" {
-				connectedUsers = newArrayValue.connections
-			}
+		case users <- activeUsers:
 		}
 	}
-	
 }
 
-func listenToClient(connection *websocket.Conn, newMessage chan []byte, connectionToRemove chan *websocket.Conn) { 
+func listenToUser(user User, newMessage chan Message, userToRemove chan User) {
 	defer func() {
-		connectionToRemove <- connection
-		connection.Close()
+		userToRemove <- user 
+		user.connection.Close()
 	}()
 
 	for {
-		_, message, err := connection.ReadMessage()
+		_, message, err := user.connection.ReadMessage()
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				log.Printf("error: %v", err)
 			}
 			break
 		}
-
-		newMessage <- bytes.TrimSpace(message)
+		newMessage <- Message{user.username, message}
 	}
 
 }
 
-func respondToClients(newMessage chan []byte, connections chan connectionArrayValue) error {
-	activeConnections := []*websocket.Conn{}
+func messageByteArr(message Message) []byte {
 	
-	for{
-		select{
-		case newArrayValue := <- connections:
-			activeConnections = newArrayValue.connections 
-			log.Printf("%d", len(activeConnections))
-		case messageToSend := <- newMessage:
-			for _, connection := range(activeConnections) {
-				err := connection.WriteMessage(1, []byte(messageToSend))
-					log.Println("sendingToAllUsers: %v", err)
+	messageString := fmt.Sprintf("%s\n%s", message.username, string(message.message))
+	fmt.Println(messageString)
+	return []byte(messageString)
+}
+
+func respondToUsers(newMessage chan Message, users chan []User) error {
+	for {
+		select {
+		case messageToSend := <-newMessage:
+			activeUsers := <-users
+			bytesToSend := messageByteArr(messageToSend)
+			for _, user := range activeUsers{
+				if user.username != messageToSend.username {	
+					err := user.connection.WriteMessage(1, bytesToSend) 
+					if err != nil {
+						log.Println("sendingToAllUsers: %v", err)
+					}
 				}
+			}
 		}
 	}
 }
@@ -107,43 +101,35 @@ func respondToClients(newMessage chan []byte, connections chan connectionArrayVa
 
 var upgrader = websocket.Upgrader{}
 
-type connectionArrayValue struct {
-	connections []*websocket.Conn
-	sender string
-}
-
-
-
 func main() {
-
-	connectionToAdd := make(chan *websocket.Conn)//PROBLEMATIC
-	connectionToRemove := make(chan* websocket.Conn)//PROBLEMATIC
-	connections := make(chan connectionArrayValue)//PROBLEMATIC 
-	newMessage := make(chan []byte)
+	userToAdd := make(chan User)
+	userToRemove := make(chan User)
+	users := make(chan []User)
+	newMessage := make(chan Message)
 
 	handleChat := func(w http.ResponseWriter, r *http.Request) {
 		connection, err := upgrader.Upgrade(w, r, nil)
 
-		if err != nil { 
-			log.Println("upgrading: ", err) 
+		if err != nil {
+			log.Println("upgrading: ", err)
 			return
 		}
+		
+		_, username, err := connection.ReadMessage()
+		if err != nil {
+			log.Println(err)
+		}
 
-		connectionToAdd<-connection
+		user := User{string(username), connection}
 
-		go listenToClient(connection, newMessage, connectionToRemove)
+		userToAdd <- user 
+
+		go listenToUser(user, newMessage, userToRemove)
 	}
-	
-	go addClients(connectionToAdd, connections)
-	go removeClients(connectionToRemove, connections)
-	go respondToClients(newMessage, connections)	
 
+	go handleActiveUsers(userToAdd, userToRemove, users)
+	go respondToUsers(newMessage, users)
 
 	http.HandleFunc("/chat", handleChat)
-	
 	http.ListenAndServe(*addr, nil)
 }
-
-
-
-
