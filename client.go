@@ -11,22 +11,16 @@ import (
 
 	"github.com/gorilla/websocket"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/bubbles/textinput"
 )
-
 
 var addr = flag.String("addr", "localhost:6428", "http service address")
 var username = flag.String("user", "anon", "username to be used in chat")
+var debug = flag.Bool("debug", false, "Print debug data")
 
-func Connection() *websocket.Conn {
-	u := url.URL{Scheme: "ws", Host: *addr, Path:"/chat"}
-	
-	c, _, err:= websocket.DefaultDialer.Dial(u.String(), nil)
-	if err != nil {
-		log.Fatal("dialing: ", err)
-	}
-
-	return c
-}
+type (
+	errMsg error
+)
 
 type Message struct {
 	senderUsername string
@@ -34,66 +28,145 @@ type Message struct {
 }
 
 type Model struct {
-	chats chan []Message
-	messageToSend chan string
-	err   error
-	signalChannel chan bool
+	server        Server
+	textInput     textinput.Model	
+	err   		  error
 }
 
+type Server struct {
+	connection	  *websocket.Conn
+	messageLog    chan []Message
+	addMessage    chan Message
+}
+
+func NewServer(url url.URL) Server {
+	if *debug { log.Println("intru in newServer") }
+	connection, _, err := websocket.DefaultDialer.Dial(url.String(), nil)
+	if err != nil { 
+		log.Println("error diaing: ", err)
+	}
+
+	messageLog := make(chan []Message)
+	addMessage := make(chan Message)
+
+	err = connection.WriteMessage(websocket.TextMessage ,[]byte(*username))
+	if err != nil {
+		log.Print("error sending username: ", err)
+	}
+
+	if *debug { log.Println("created Server") }
+	newServer := Server{connection, messageLog, addMessage}
+	go newServer.Listen()
+	go newServer.HandleLogs()
+	
+	if *debug { log.Println("Returning new server") }
+	return newServer
+}
+
+func (server Server) HandleLogs() {
+	concreteMessageLog := []Message{}
+	for {
+		select {
+		case newMessage := <- server.addMessage:
+			concreteMessageLog = append(concreteMessageLog, newMessage)
+		case server.messageLog <- concreteMessageLog:
+		}
+	}
+}
+
+
+func (server Server) Listen() {
+	for {
+		var readUsername string
+		var readText string
+	
+		_, username, err := server.connection.ReadMessage()	
+		if err != nil {
+			log.Println("err reading: ", err)
+			return
+		}
+
+		readUsername = string(username)
+		
+		_, contents, err := server.connection.ReadMessage()
+		if err != nil {
+			log.Println("err reading: ", err)
+			return
+		}
+
+		readText = string(contents)
+
+		newMessage := Message{senderUsername: readUsername, contents: readText}
+		server.addMessage <- newMessage
+	}
+}
+
+func (server Server) SendMessage(message string) {
+	err := server.connection.WriteMessage(websocket.TextMessage, []byte(message))
+	if err != nil {
+		log.Println("sending to server error: ", err)
+	}
+}
+
+
 func (m Model) Init() tea.Cmd{
-	log.Println("initialized tea model")
-	return nil
+	if *debug { log.Println("initialized tea model") }
+	
+	return textinput.Blink
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	log.Println("updating Model")
-	
+	if *debug { log.Println("updating Model") }
+	var cmd tea.Cmd	
 
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		switch msg.String() {
-		case "q", "ctrl+c", "esc":
+		switch msg.Type {
+		case tea.KeyCtrlC, tea.KeyEsc:
+			if *debug { log.Println("interrupt") }
+
+			err := m.server.connection.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+			if err != nil {
+				log.Println("write close err:", err)
+			}
+			select {
+			case <-time.After(time.Second):
+			}
+			m.server.connection.Close()
 			return m, tea.Quit
-		case "enter":
-			m.messageToSend <- "Spoof message sent with enter"
-			return m, nil
-		default:
-			return m, nil
+
+		case tea.KeyEnter:
+			if (m.textInput.Value() != "") {
+				m.server.SendMessage(m.textInput.Value())
+				m.textInput.SetValue("")
+				return m, nil 
+			}
 		}
-	default:
+
+	case errMsg:
+		m.err = msg
 		return m, nil
 	}
-}
 
+	m.textInput, cmd = m.textInput.Update(msg)
+	return m, cmd
+}
 
 func (m Model) View() string {
-	log.Println("Trying to render")
+	if *debug  { log.Println("Trying to render") }
 	s := fmt.Sprintln("Messages: ")
 
-	for _, message := range(<-m.chats){
-		s += fmt.Sprintln("    user: ", message.senderUsername)
-		s += fmt.Sprintln("    ", message.contents)
+	for _, message := range(<-m.server.messageLog){
+		s += message.senderUsername
+		s += ": "
+		s += message.contents
+		s += "\n"
 	}
 
-	log.Print(s)
+	s += m.textInput.View()
+
 	return s + "\n"
 
-}
-
-
-func handleMessageLog(addMessage chan Message, messageLog chan []Message) {
-	concreteMessageLog := []Message{}
-
-	for {
-		log.Println("waiting in handle message log")
-		select{
-		case newMessage := <- addMessage:
-			log.Println("appending message to log")
-			concreteMessageLog = append(concreteMessageLog, newMessage)
-		case messageLog <- concreteMessageLog:
-			log.Println("sending messageLog")
-		}
-	}
 }
 
 
@@ -104,82 +177,14 @@ func main(){
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt)
 	
-	done := make(chan struct{})
-	addMessage := make(chan Message)
-	messageLog := make(chan []Message)
-	sendMessageToServer := make(chan string)
+	ti := textinput.New()
+	ti.Focus()
 
 
-	log.Println("exited program run")
+	bubbleProgram := tea.NewProgram(Model{server: NewServer(url.URL{Scheme: "ws", Host: *addr, Path: "/chat"}), textInput: ti})
+	//TODO: foloseste sync si waitgroup
 	
-	
-	connection := Connection()
-	defer connection.Close()
 
-	connection.WriteMessage(websocket.TextMessage, []byte(*username))
-	connection.WriteMessage(websocket.TextMessage, []byte("Spoof message"))	
-
-
-
-	go func() {
-		defer close(done)
-		for {
-			log.Println("waiting in anon function that reads messages")
-			_, messageUser, err := connection.ReadMessage()
-			if err != nil {
-				log.Println("reading error: ", err)
-				return
-			}
-
-			_, messageContents, err := connection.ReadMessage()
-			if err != nil {
-				log.Println("reading error: ", err)
-			}
-			log.Println("trying to add message")
-			addMessage <- Message{string(messageUser), string(messageContents)}
-		}
-	}()
-
-	
-	go func() { // handle server I/O
-		for {
-			log.Println("waiting in server i/o")
-			select{
-			case <- done:
-				return
-			 //add write message case
-			 case toSend := <- sendMessageToServer: 
-				 log.Println("sending message")
-				 err := connection.WriteMessage(websocket.TextMessage, []byte(toSend))
-				 if err != nil {
-					 log.Println("err writing message: ", err)
-				 }
-			case <- interrupt:
-				log.Println("interrupt")
-				err := connection.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-				if err != nil {
-					log.Println("write close err:", err)
-					return
-				}
-				
-				select {
-				case <-done:
-				case <-time.After(time.Second):
-				}
-				os.Exit(0)
-			}
-		}
-	}()
-
-
-	log.Println("got to end of main")	
-	
-	//bubbleSignal := make(chan bool)
-
-	bubbleProgram := tea.NewProgram(Model{chats: messageLog, messageToSend: sendMessageToServer, err: nil})
-
-	go handleMessageLog(addMessage, messageLog)
-	 //TODO: foloseste sync si waitgroup
 	if _, err := bubbleProgram.Run(); err != nil {
 		log.Fatal(err)
 	}
