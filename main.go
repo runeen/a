@@ -1,12 +1,12 @@
 package main
 
 import (
-	//"bytes"
 	"errors"
 	"flag"
 	"log"
-	"fmt"
+	//"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/gorilla/websocket"
 )
@@ -14,13 +14,13 @@ import (
 var addr = flag.String("addr", "localhost:6428", "http service address")
 
 type User struct {
-	username	string
-	connection  *websocket.Conn
+	username   string
+	connection *websocket.Conn
 }
 
 type Message struct {
-	username	string
-	message		[]byte	
+	username string
+	message  []byte
 }
 
 func removeUserFromSlice(users []User, toRemove string) ([]User, error) {
@@ -46,14 +46,16 @@ func handleActiveUsers(userToAdd chan User, userToRemove chan User, users chan [
 		select {
 		case toAdd := <-userToAdd:
 			ok := true
-			for _, existingUser := range(activeUsers) {
+			for _, existingUser := range activeUsers {
 				if toAdd.username == existingUser.username {
 					toAdd.connection.Close()
 					ok = false
 					break
 				}
 			}
-			if ok { activeUsers = append(activeUsers, toAdd) }
+			if ok {
+				activeUsers = append(activeUsers, toAdd)
+			}
 
 		case toRemove := <-userToRemove:
 			activeUsers, err = removeUserFromSlice(activeUsers, toRemove.username)
@@ -67,9 +69,11 @@ func handleActiveUsers(userToAdd chan User, userToRemove chan User, users chan [
 
 func listenToUser(user User, newMessage chan Message, userToRemove chan User) {
 	defer func() {
-		userToRemove <- user 
+		userToRemove <- user
 		user.connection.Close()
 	}()
+
+	newMessage <- Message{"SERVER", []byte(user.username + " Connected")}
 
 	for {
 		_, message, err := user.connection.ReadMessage()
@@ -82,12 +86,16 @@ func listenToUser(user User, newMessage chan Message, userToRemove chan User) {
 		newMessage <- Message{user.username, message}
 	}
 
+	newMessage <- Message{"SERVER", []byte(user.username + " DISCONNECTED")}
+
 }
 
-func messageByteArr(message Message) []byte {
-	
-	messageString := fmt.Sprintf("%s\n%s", message.username, string(message.message))
-	fmt.Println(messageString)
+func (message Message) ByteArr() []byte {
+	messageString := "\x01\x02"
+	messageString += message.username
+	messageString += "\x03"
+	messageString += string(message.message)
+
 	return []byte(messageString)
 }
 
@@ -95,22 +103,33 @@ func respondToUsers(newMessage chan Message, users chan []User) error {
 	for {
 		select {
 		case messageToSend := <-newMessage:
-			log.Println(messageToSend.message)
 			activeUsers := <-users
-			for _, user := range activeUsers{
-				err := user.connection.WriteMessage(1, []byte(messageToSend.username)) 
+
+			bytesToSend := messageToSend.ByteArr()
+
+			for _, user := range activeUsers {
+				err := user.connection.WriteMessage(1, bytesToSend)
 				if err != nil {
-					log.Println("sendingToAllUsers: ", err)
-				}
-				err = user.connection.WriteMessage(1, messageToSend.message)
-				if err != nil {
-					log.Println("sendingToAllUsers: ", err)
+					log.Println("Error sendingToAllUsers: ", err)
 				}
 			}
 		}
 	}
 }
 
+func UsernameExists(users chan []User, username string) bool {
+	log.Println("intru in usernameExists")
+	concreteUsers := <-users
+
+	for _, user := range concreteUsers {
+		log.Println("comparing: " + user.username + " " + username)
+		if username == user.username {
+			return true
+		}
+	}
+
+	return false
+}
 
 var upgrader = websocket.Upgrader{}
 
@@ -127,15 +146,42 @@ func main() {
 			log.Println("upgrading: ", err)
 			return
 		}
-		
-		_, username, err := connection.ReadMessage()
+
+		_, usernameBytes, err := connection.ReadMessage()
 		if err != nil {
 			log.Println(err)
 		}
 
-		user := User{string(username), connection}
+		username := string(usernameBytes)
 
-		userToAdd <- user 
+		isUsernameValid := !UsernameExists(users, username)
+		suffix := 0
+		var usernameToCheck string
+
+		for !isUsernameValid {
+			suffix++
+			usernameToCheck = username + strconv.Itoa(suffix)
+			log.Println(string(suffix))
+			isUsernameValid = !UsernameExists(users, usernameToCheck)
+		}
+
+		if suffix != 0 {
+			username += strconv.Itoa(suffix)
+			err = connection.WriteMessage(websocket.TextMessage, []byte("\x05"+username))
+			if err != nil {
+				log.Println(err)
+			}
+		} else {
+			err = connection.WriteMessage(websocket.TextMessage, []byte("\x04"))
+			if err != nil {
+				log.Println("error sending ok")
+			}
+
+		}
+
+		user := User{username, connection}
+
+		userToAdd <- user
 
 		go listenToUser(user, newMessage, userToRemove)
 	}

@@ -1,17 +1,17 @@
 package main
 
 import (
-	"fmt"
 	"flag"
+	"fmt"
 	"log"
 	"net/url"
 	"os"
 	"os/signal"
 	"time"
 
-	"github.com/gorilla/websocket"
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/gorilla/websocket"
 )
 
 var addr = flag.String("addr", "localhost:6428", "http service address")
@@ -24,42 +24,71 @@ type (
 
 type Message struct {
 	senderUsername string
-	contents	   string
+	contents       string
 }
 
 type Model struct {
-	server        Server
-	textInput     textinput.Model	
-	err   		  error
+	server    Server
+	textInput textinput.Model
+	err       error
 }
 
 type Server struct {
-	connection	  *websocket.Conn
-	messageLog    chan []Message
-	addMessage    chan Message
+	connection *websocket.Conn
+	messageLog chan []Message
+	addMessage chan Message
 }
 
 func NewServer(url url.URL) Server {
-	if *debug { log.Println("intru in newServer") }
+	if *debug {
+		log.Println("intru in newServer")
+	}
 	connection, _, err := websocket.DefaultDialer.Dial(url.String(), nil)
-	if err != nil { 
+	if err != nil {
 		log.Println("error diaing: ", err)
 	}
 
 	messageLog := make(chan []Message)
 	addMessage := make(chan Message)
 
-	err = connection.WriteMessage(websocket.TextMessage ,[]byte(*username))
+	bytesToSend := []byte{'\x00'}
+	bytesToSend = append(bytesToSend, []byte(*username)...)
+
+	err = connection.WriteMessage(websocket.TextMessage, bytesToSend)
 	if err != nil {
 		log.Print("error sending username: ", err)
 	}
 
-	if *debug { log.Println("created Server") }
+	_, usernameResponse, err := connection.ReadMessage()
+	if err != nil {
+		log.Print("error confirming username: ", err)
+	}
+
+	if *debug {
+		log.Println("username response ", string(usernameResponse))
+	}
+
+	if usernameResponse[0] == '\x04' {
+	}
+
+	if usernameResponse[0] == '\x05' {
+		*username = string(usernameResponse[1:])
+	}
+
+	if *debug {
+		log.Println(*username)
+	}
+
+	if *debug {
+		log.Println("created Server")
+	}
 	newServer := Server{connection, messageLog, addMessage}
 	go newServer.Listen()
 	go newServer.HandleLogs()
-	
-	if *debug { log.Println("Returning new server") }
+
+	if *debug {
+		log.Println("Returning new server")
+	}
 	return newServer
 }
 
@@ -67,37 +96,53 @@ func (server Server) HandleLogs() {
 	concreteMessageLog := []Message{}
 	for {
 		select {
-		case newMessage := <- server.addMessage:
+		case newMessage := <-server.addMessage:
 			concreteMessageLog = append(concreteMessageLog, newMessage)
 		case server.messageLog <- concreteMessageLog:
 		}
 	}
 }
 
-
 func (server Server) Listen() {
 	for {
-		var readUsername string
-		var readText string
-	
-		_, username, err := server.connection.ReadMessage()	
+		_, recievedBytes, err := server.connection.ReadMessage()
 		if err != nil {
 			log.Println("err reading: ", err)
 			return
 		}
 
-		readUsername = string(username)
-		
-		_, contents, err := server.connection.ReadMessage()
-		if err != nil {
-			log.Println("err reading: ", err)
-			return
+		switch recievedBytes[0] {
+		case '\x01': // New Message
+			senderUsername := ""
+			contents := ""
+
+			addingTo := 0 // 1 - username, 2 - message
+
+			for idx, char := range recievedBytes {
+				if idx == 0 {
+					continue
+				}
+
+				switch addingTo {
+				case 0:
+					if char == '\x02' {
+						addingTo = 1
+						continue
+					}
+				case 1:
+					if char == '\x03' {
+						addingTo = 2
+						continue
+					}
+					senderUsername += string(char)
+				case 2:
+					contents += string(char)
+				}
+			}
+
+			newMessage := Message{senderUsername, contents}
+			server.addMessage <- newMessage
 		}
-
-		readText = string(contents)
-
-		newMessage := Message{senderUsername: readUsername, contents: readText}
-		server.addMessage <- newMessage
 	}
 }
 
@@ -108,22 +153,27 @@ func (server Server) SendMessage(message string) {
 	}
 }
 
+func (m Model) Init() tea.Cmd {
+	if *debug {
+		log.Println("initialized tea model")
+	}
 
-func (m Model) Init() tea.Cmd{
-	if *debug { log.Println("initialized tea model") }
-	
 	return textinput.Blink
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if *debug { log.Println("updating Model") }
-	var cmd tea.Cmd	
+	if *debug {
+		log.Println("updating Model")
+	}
+	var cmd tea.Cmd
 
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.Type {
 		case tea.KeyCtrlC, tea.KeyEsc:
-			if *debug { log.Println("interrupt") }
+			if *debug {
+				log.Println("interrupt")
+			}
 
 			err := m.server.connection.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 			if err != nil {
@@ -136,10 +186,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 
 		case tea.KeyEnter:
-			if (m.textInput.Value() != "") {
+			if m.textInput.Value() != "" {
 				m.server.SendMessage(m.textInput.Value())
 				m.textInput.SetValue("")
-				return m, nil 
+				return m, nil
 			}
 		}
 
@@ -153,43 +203,45 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) View() string {
-	if *debug  { log.Println("Trying to render") }
-	s := fmt.Sprintln("Messages: ")
+	if *debug {
+		log.Println("Trying to render")
+	}
 
-	for _, message := range(<-m.server.messageLog){
+	s := fmt.Sprintln("USER: %s", *username)
+	s += fmt.Sprintln("Server: %s", *addr)
+	s += "-----------------------------"
+	s += fmt.Sprintln("Messages: ")
+
+	for _, message := range <-m.server.messageLog {
 		s += message.senderUsername
 		s += ": "
 		s += message.contents
 		s += "\n"
 	}
 
+	s += *username
+	s += ": "
 	s += m.textInput.View()
 
 	return s + "\n"
 
 }
 
-
-func main(){
+func main() {
 	flag.Parse()
 	log.SetFlags(0)
-	
+
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt)
-	
+
 	ti := textinput.New()
 	ti.Focus()
 
-
 	bubbleProgram := tea.NewProgram(Model{server: NewServer(url.URL{Scheme: "ws", Host: *addr, Path: "/chat"}), textInput: ti})
 	//TODO: foloseste sync si waitgroup
-	
 
 	if _, err := bubbleProgram.Run(); err != nil {
 		log.Fatal(err)
 	}
 
-
 }
-
-
