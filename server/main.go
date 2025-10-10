@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"errors"
@@ -18,6 +18,7 @@ type User struct {
 	connection *websocket.Conn
 }
 
+//TODO: TRANFORMA IN TIP MAI GENERIC (COMMAND/REQUEST)
 type Message struct {
 	username string
 	message  []byte
@@ -89,6 +90,7 @@ func listenToUser(user User, newMessage chan Message, userToRemove chan User) {
 	newMessage <- Message{"SERVER", []byte(user.username + " DISCONNECTED")}
 
 }
+
 
 func (message Message) ByteArr() []byte {
 	messageString := "\x01\x02"
